@@ -13,9 +13,11 @@ name: build
 # graphical one, unseenet-bootable#5), run on checkouts of unseenet and
 # unseenet-gui at the commits the gate saw.
 #
-# When: each night after the portable builds, only when the zips or the image
-# tools changed since the "dev" build here; by hand; on pull requests (as
-# artifacts). Publishing "dev" needs the secret UNSEENET_RELEASE_KEY.
+# When: each night after the portable builds, only when this repository's image
+# tools (tools/, this workflow) changed since the "dev" build here - a new commit
+# on the core's or the clients' main alone builds nothing here, as the portable
+# builds test those each night; by hand (force builds regardless); on pull
+# requests (as artifacts). Publishing "dev" needs the secret UNSEENET_RELEASE_KEY.
 # A v* tag (made by follow-portable.yml when unseenet-portable releases) builds
 # that release: the portable release of the same tag, the parts at the tags its
 # versions.toml names, and the release here; the maintainer signs it afterwards.
@@ -70,6 +72,9 @@ jobs:
       tui: ${{ steps.parts.outputs.tui }}
       gui: ${{ steps.parts.outputs.gui }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0                    # to compare with the dev build's commit
       - name: A release - the parts the portable release of this tag names
         id: parts
         if: startsWith(github.ref, 'refs/tags/v')
@@ -105,8 +110,8 @@ jobs:
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
-          GATE: ${{ needs.gate.outputs.build }}
           EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force || false }}
         run: |
           LINES=$(cd usb && sha256sum */*.zip | awk '{print "Made from " $2 " " $1}')
           { echo "lines<<EOF_LINES"; echo "$LINES"; echo "EOF_LINES"; } >> "$GITHUB_OUTPUT"
@@ -117,14 +122,17 @@ jobs:
             echo "::notice::No release key here yet: the nightly build is skipped."
             echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if [ "$GATE" = true ] && { [ "$EVENT" != schedule ] && [ "$EVENT" != workflow_dispatch ]; } ; then
-            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          NOTES=$(gh release view dev -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)
-          SAME=true
-          while read -r line; do echo "$NOTES" | grep -qF "$line" || SAME=false; done <<< "$LINES"
-          if [ "$GATE" = true ] || [ "$SAME" = false ]; then echo "build=true" >> "$GITHUB_OUTPUT"
-          else echo "Nothing changed: skipping."; echo "build=false" >> "$GITHUB_OUTPUT"; fi
+          build() { echo "$1"; echo "build=$2" >> "$GITHUB_OUTPUT"; exit 0; }
+          case "$EVENT" in schedule|workflow_dispatch) ;; *) build "A $EVENT: building." true;; esac
+          [ "$FORCE" = true ] && build "Forced: building." true
+          [ "$GITHUB_REF" = refs/heads/main ] || build "Not main: building." true
+          # Only the image tools decide: the core and the clients change on main
+          # almost every day, and their zips are never byte for byte the same.
+          DEV=$(git ls-remote origin refs/tags/dev | cut -f1)
+          { [ -n "$DEV" ] && git cat-file -e "$DEV^{commit}" 2>/dev/null; } || build "No dev build yet: building." true
+          git diff --quiet "$DEV" HEAD -- tools/ .github/workflows/build.yml \
+            || build "The image tools changed since the dev build: building." true
+          build "The image tools are as in the dev build: skipping." false
       - uses: actions/upload-artifact@v4
         with:
           name: usb
